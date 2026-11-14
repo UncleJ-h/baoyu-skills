@@ -11,6 +11,17 @@ export interface SpawnInput {
   refImages?: string[];
 }
 
+async function buildCodexEnv(): Promise<{ env: NodeJS.ProcessEnv; cleanup?: () => Promise<void> }> {
+  // 2026-11-13 piece-180 三连挂死验尸定版：本适配器曾把 service_tier=default/priority/scale
+  // 改写成 fast 并拷 config+auth 进极简临时 CODEX_HOME。实测该极简 HOME 会让 codex 起会话
+  // 自举时的模型列表刷新子进程挂死（rollout 停在首条 user message 后，无任何模型事件，
+  // no_image_gen_tool_use 假等待），且桌面端会把全局 config 反复还原成 default，导致每次
+  // 运行都中招。codex-cli 0.168.0 已把 service_tier 当 Option<String>（default=标准路由），
+  // 主配置直跑是 2026-09-09 18/18 定版配方。故永久移除自动隔离，env 原样透传。
+  // 若未来 codex-cli 再出现 service_tier 枚举拒绝，走升级 CLI，不走隔离。
+  return { env: process.env };
+}
+
 export async function runCodexExec(input: SpawnInput): Promise<CodexRunResult> {
   const start = Date.now();
   const logDir = await mkdtemp(path.join(tmpdir(), "codex-imggen-"));
@@ -31,8 +42,16 @@ export async function runCodexExec(input: SpawnInput): Promise<CodexRunResult> {
   }
   args.push("-");
 
+  const codexEnv = await buildCodexEnv();
   let timedOut = false;
-  const child = spawn("codex", args, { stdio: ["pipe", "pipe", "pipe"] });
+  // detached: true 让 codex 独立进程组——超时后按组击杀（负 PID），否则 codex 自己
+  // spawn 的孙进程（模型刷新 helper 等）握住 stdio 管道，"close" 永不触发，
+  // wrapper 会无限挂死在自己的 timeout 之后（2026-11-13 三次实证）。
+  const child = spawn("codex", args, {
+    stdio: ["pipe", "pipe", "pipe"],
+    env: codexEnv.env,
+    detached: true,
+  });
 
   let stdout = "";
   let stderr = "";
@@ -46,16 +65,26 @@ export async function runCodexExec(input: SpawnInput): Promise<CodexRunResult> {
   child.stdin.write(input.instruction);
   child.stdin.end();
 
+  const killTree = (signal: NodeJS.Signals) => {
+    if (child.pid == null) return;
+    try {
+      process.kill(-child.pid, signal);
+    } catch {
+      child.kill(signal);
+    }
+  };
+
   const timer = setTimeout(() => {
     timedOut = true;
-    child.kill("SIGTERM");
-    setTimeout(() => child.kill("SIGKILL"), 2000);
+    killTree("SIGTERM");
+    setTimeout(() => killTree("SIGKILL"), 2000);
   }, input.timeoutMs);
 
   const exit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
     child.on("close", (code, signal) => resolve({ code, signal }));
   });
   clearTimeout(timer);
+  await codexEnv.cleanup?.();
 
   await writeFile(rawLogPath, stdout + (stderr ? `\n--- stderr ---\n${stderr}` : ""));
 
