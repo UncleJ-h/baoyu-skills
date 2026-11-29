@@ -9,6 +9,7 @@ export interface CliOptions {
   retryDelayMs: number;
   cacheDir: string | null;
   logFile: string | null;
+  reasoningEffort: "low" | "medium" | "high" | "ultra" | "inherit";
   verbose: boolean;
 }
 

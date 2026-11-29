@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 import { readFile, mkdir, copyFile, stat } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import path from "node:path";
 import process from "node:process";
@@ -28,6 +29,7 @@ Options:
   --retry-delay <ms>      Base retry delay (exponential). Default: 1500
   --cache-dir <path>      Enable idempotency cache. Disabled by default.
   --log-file <path>       Append JSONL log
+  --reasoning-effort <v>  Override Codex wrapper reasoning effort (low|medium|high|ultra|inherit). Default: low
   -v, --verbose           Verbose stderr logging
   -h, --help              Show this help
 
@@ -58,8 +60,10 @@ function parseArgs(argv: string[]): CliOptions {
     retryDelayMs: 1500,
     cacheDir: null,
     logFile: null,
+    reasoningEffort: "low",
     verbose: false,
   };
+  const VALID_EFFORTS = new Set(["low", "medium", "high", "ultra", "inherit"]);
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const next = () => argv[++i];
@@ -74,6 +78,14 @@ function parseArgs(argv: string[]): CliOptions {
       case "--retry-delay": opts.retryDelayMs = Number(next()); break;
       case "--cache-dir": opts.cacheDir = next(); break;
       case "--log-file": opts.logFile = next(); break;
+      case "--reasoning-effort": {
+        const val = next();
+        if (!VALID_EFFORTS.has(val)) {
+          throw new GenError("invalid_args", `Invalid --reasoning-effort: ${val}`, false);
+        }
+        opts.reasoningEffort = val as CliOptions["reasoningEffort"];
+        break;
+      }
       case "-v":
       case "--verbose": opts.verbose = true; break;
       case "-h":
@@ -160,6 +172,7 @@ async function attemptGenerate(
     instruction,
     timeoutMs: opts.timeoutMs,
     refImages: opts.refImages,
+    reasoningEffort: opts.reasoningEffort,
   });
 
   await log.info("codex.completed", {
@@ -223,9 +236,22 @@ async function generate(opts: CliOptions, log: JsonLogger): Promise<GenerateResu
     await log.info("cache.miss", { key });
   }
 
-  // lock to prevent concurrent codex exec
+  // Lock only per Codex home by default. A single global lock makes independent
+  // Claude/Codex image jobs block each other even though each codex exec gets
+  // its own thread/output directory. Set BAOYU_CODEX_IMAGEGEN_GLOBAL_LOCK=1
+  // when a caller deliberately wants whole-machine serialization.
   const lockDir = opts.cacheDir ?? path.join(homedir(), ".cache", "baoyu-codex-imagegen");
-  const lock = new FileLock(path.join(lockDir, "codex-exec.lock"));
+  const lockScope =
+    process.env.BAOYU_CODEX_IMAGEGEN_GLOBAL_LOCK === "1"
+      ? "global"
+      : createHash("sha256")
+          .update(
+            process.env.CODEX_HOME ??
+              `${path.join(homedir(), ".codex")}|ppid:${process.ppid}`,
+          )
+          .digest("hex")
+          .slice(0, 12);
+  const lock = new FileLock(path.join(lockDir, `codex-exec-${lockScope}.lock`));
   try {
     await lock.acquire(60_000);
   } catch (e) {

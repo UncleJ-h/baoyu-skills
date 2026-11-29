@@ -9,6 +9,7 @@ export interface SpawnInput {
   instruction: string;
   timeoutMs: number;
   refImages?: string[];
+  reasoningEffort?: "low" | "medium" | "high" | "ultra" | "inherit";
 }
 
 async function buildCodexEnv(): Promise<{ env: NodeJS.ProcessEnv; cleanup?: () => Promise<void> }> {
@@ -37,6 +38,12 @@ export async function runCodexExec(input: SpawnInput): Promise<CodexRunResult> {
     "danger-full-access",
     "--skip-git-repo-check",
   ];
+  // 2026-11-28 piece-181 实测：全局 ~/.codex/config.toml 常开 model_reasoning_effort="ultra"，
+  // 生图外壳只需调用 image_gen，继承 ultra 会空烧 226s / 1.4M input；仅对子进程传 -c low
+  // 实测降至 50s / 205K input（4.5x 提速、85% 省 token），画质无损且不碰全局 config 与 service_tier。
+  if (input.reasoningEffort && input.reasoningEffort !== "inherit") {
+    args.push("-c", `model_reasoning_effort="${input.reasoningEffort}"`);
+  }
   for (const img of input.refImages ?? []) {
     args.push("--image", img);
   }
